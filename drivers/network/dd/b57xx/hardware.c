@@ -60,7 +60,6 @@ NICRecognizeHardware(
 {
     UINT i;
     ULONG AdditionalFrameSize = sizeof(ETH_HEADER);
-    ULONG Alignment;
 
     ASSERT(Adapter->PciState.DeviceID != 0);
 
@@ -106,15 +105,9 @@ NICRecognizeHardware(
                         Adapter->DeviceID == B5714S ||
                         Adapter->DeviceID == B5715S;
 
-    Alignment = Adapter->PciState.CacheLineSize;
-    Alignment = ALIGN_UP_BY(Alignment, 8);
-
     /* Standard receive producer ring */
     Adapter->MaxFrameSize = PAYLOAD_SIZE_STANDARD + AdditionalFrameSize;
-
-    Adapter->StandardProducer.FrameBufferLength = ALIGN_UP_BY(Adapter->MaxFrameSize, Alignment);
     Adapter->StandardProducer.Count = Adapter->DeviceID == B5705 ? 512 : NUM_RX_BUFFER_DESCRIPTORS;
-    Adapter->StandardProducer.Index = Adapter->StandardProducer.Count - 1;
 
     /* Receive consumer rings */
     Adapter->ReturnConsumer[0].Count = Adapter->DeviceID == B5705 ? 512 : NUM_RX_RETURN_DESCRIPTORS;
@@ -123,6 +116,54 @@ NICRecognizeHardware(
     Adapter->SendProducer[0].Count = NUM_TX_BUFFER_DESCRIPTORS;
 
     return NDIS_STATUS_SUCCESS;
+}
+
+static
+VOID
+NICInitTxRing(
+    _In_ PB57XX_ADAPTER Adapter)
+{
+    PB57XX_SEND_BLOCK SendProducer = &Adapter->SendProducer[0];
+
+    InitializeListHead(&Adapter->SendQueueList);
+
+    Adapter->TxTimeOut = 0;
+
+    SendProducer->ProducerIndex = 0;
+    SendProducer->ConsumerIndex = 0;
+    SendProducer->PendingDescriptors = 0;
+}
+
+static
+VOID
+NICInitRxRing(
+    _In_ PB57XX_ADAPTER Adapter)
+{
+    PB57XX_RECEIVE_CONSUMER_BLOCK ReturnConsumer = &Adapter->ReturnConsumer[0];
+    PB57XX_RECEIVE_PRODUCER_BLOCK StandardProducer = &Adapter->StandardProducer;
+    PB57XX_RECEIVE_BUFFER_DESCRIPTOR BufferDescriptor = &StandardProducer->pRing[0];
+    PB57XX_RX_CONTEXT RxContext = Adapter->RxContext;
+    ULONG i;
+
+    ReturnConsumer->Index = 0;
+    StandardProducer->Index = StandardProducer->Count - 1;
+
+    for (i = 0; i < StandardProducer->Count; i++)
+    {
+        BufferDescriptor->Index = 0;
+        BufferDescriptor->Reserved = 0;
+        BufferDescriptor->Type = 0;
+        BufferDescriptor->Flags = B57XX_RBD_PACKET_END;
+        BufferDescriptor->Length = Adapter->MaxFrameSize;
+        BufferDescriptor->Opaque = (ULONG)((ULONG_PTR)RxContext - (ULONG_PTR)Adapter->RxContext);
+        BufferDescriptor->HostAddress.LowPart = RxContext->PhysicalAddress.LowPart;
+        BufferDescriptor->HostAddress.HighPart = RxContext->PhysicalAddress.HighPart;
+
+        BufferDescriptor++;
+        RxContext++;
+    }
+
+    Adapter->RxBuffersFree = StandardProducer->Count;
 }
 
 _Check_return_
@@ -533,6 +574,7 @@ NICSoftReset(
     B57XXWriteRegInd(Adapter, B57XX_REG_STD_RX_RING_REPL, 25);
 
     /* Initialization Procedure step 45-47: Initialize send rings & Disable unused send rings */
+    NICInitTxRing(Adapter);
     Adapter->SendProducer[0].RingControlBlock.MaxLength = Adapter->SendProducer[0].Count;
     Adapter->SendProducer[0].RingControlBlock.NICRingAddress = B57XX_ADDR_SEND_RINGS;
     B57XXWriteMemoryRCB(Adapter, B57XX_ADDR_SEND_RCBS, &Adapter->SendProducer[0].RingControlBlock);
@@ -553,6 +595,7 @@ NICSoftReset(
     }
 
     /* Initialization Procedure step 48-50: Initialize Receive Return Rings & Disable unused ones */
+    NICInitRxRing(Adapter);
     Adapter->ReturnConsumer[0].RingControlBlock.MaxLength = Adapter->ReturnConsumer[0].Count;
     Adapter->ReturnConsumer[0].RingControlBlock.NICRingAddress = 0;
     B57XXWriteMemoryRCB(Adapter,
@@ -1267,14 +1310,6 @@ NICInterruptSignalComplete(
 }
 
 VOID
-NICReceiveSignalComplete(
-    _In_ PB57XX_ADAPTER Adapter)
-{
-    B57XXWriteMailbox(Adapter, B57XX_MBOX_RXC_RET_RING_INDEX1, Adapter->ReturnConsumer[0].Index);
-    B57XXWriteMailbox(Adapter, B57XX_MBOX_STD_RXP_RING_INDEX, Adapter->StandardProducer.Index);
-}
-
-VOID
 NICQueryStatisticCounter(
     _In_ PB57XX_ADAPTER Adapter,
     _In_ NDIS_OID Oid,
@@ -1366,6 +1401,67 @@ NICOutputDebugInfo(
     NDIS_MinDbgPrint("TX RISC: (State: 0x%lx, Mode: 0x%lx)\n",
                      B57XXReadRegInd(Adapter, B57XX_REG_TX_RISC_STATE),
                      B57XXReadRegInd(Adapter, B57XX_REG_TX_RISC_MODE));
+}
+
+static
+BOOLEAN
+NICCheckForTxHang(
+    _In_ PB57XX_ADAPTER Adapter)
+{
+    PB57XX_SEND_BLOCK SendProducer = &Adapter->SendProducer[0];
+    BOOLEAN Result = FALSE;
+
+    NdisAcquireSpinLock(&Adapter->SendLock);
+
+    if (SendProducer->PendingDescriptors > 0)
+    {
+        if ((Adapter->TxTimeOut > 0) && (--Adapter->TxTimeOut == 0))
+        {
+            Result = TRUE;
+        }
+    }
+
+    NdisReleaseSpinLock(&Adapter->SendLock);
+
+    return Result;
+}
+
+BOOLEAN
+NTAPI
+MiniportCheckForHang(
+    _In_ NDIS_HANDLE MiniportAdapterContext)
+{
+    PB57XX_ADAPTER Adapter = MiniportAdapterContext;
+
+    if (!Adapter->AdapterActive)
+        return FALSE;
+
+    // TODO
+    {
+        PB57XX_SEND_BLOCK SendProducer = &Adapter->SendProducer[0];
+        ULONG HwConsumerIndex = Adapter->Status.pBlock->RingIndexPairs[0].SendConsumerIndex;
+        ULONG ConsumerIndex = SendProducer->ConsumerIndex;
+
+        NDIS_MinDbgPrint("TX state SW %lu HW %lu pend %lu\n",
+                         ConsumerIndex, HwConsumerIndex, SendProducer->PendingDescriptors);
+    }
+    {
+        PB57XX_RECEIVE_CONSUMER_BLOCK ReturnConsumer = &Adapter->ReturnConsumer[0];
+        ULONG ConsumerIndex = ReturnConsumer->Index;
+        ULONG ProducerIndex = Adapter->Status.pBlock->RingIndexPairs[0].ReceiveProducerIndex;
+
+        NDIS_MinDbgPrint("RX state SW %lu HW %lu free %lu\n",
+                         ConsumerIndex, ProducerIndex, Adapter->RxBuffersFree);
+    }
+
+    if (NICCheckForTxHang(Adapter))
+    {
+        NDIS_MinDbgPrint("Transmit timeout detected\n");
+        NICOutputDebugInfo(Adapter);
+        return TRUE;
+    }
+
+    return FALSE;
 }
 
 /* B57XX FUNCTIONS ********************************************************************************/
@@ -1511,20 +1607,4 @@ B57XXReadStatistic(
             pLargeInt->LowPart = B57XXReadReg(Adapter, RegOffset);
         }
     }
-}
-
-VOID
-B57XXAccumulateAddress(
-    _Out_ PB57XX_PHYSICAL_ADDRESS pDestination,
-    _In_ LONG Offset)
-{
-    NDIS_PHYSICAL_ADDRESS Address;
-
-    Address.HighPart = pDestination->HighPart;
-    Address.LowPart = pDestination->LowPart;
-
-    Address.QuadPart += Offset;
-
-    pDestination->HighPart = Address.HighPart;
-    pDestination->LowPart = Address.LowPart;
 }
