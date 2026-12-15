@@ -110,7 +110,10 @@ NICRecognizeHardware(
     Adapter->StandardProducer.Count = Adapter->DeviceID == B5705 ? 512 : NUM_RX_BUFFER_DESCRIPTORS;
 
     /* Receive consumer rings */
-    Adapter->ReturnConsumer[0].Count = Adapter->DeviceID == B5705 ? 512 : NUM_RX_RETURN_DESCRIPTORS;
+    if (Adapter->DeviceID == B5705 || Adapter->DeviceID == B5751) // FIXME: More devices?
+        Adapter->ReturnConsumer[0].Count = 512;
+    else
+        Adapter->ReturnConsumer[0].Count = NUM_RX_RETURN_DESCRIPTORS;
 
     /* Send producer rings */
     Adapter->SendProducer[0].Count = NUM_TX_BUFFER_DESCRIPTORS;
