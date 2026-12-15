@@ -121,6 +121,7 @@ typedef struct _B57XX_ADAPTER
     B57XX_DEVICE_ID DeviceID;
 
     BOOLEAN AdapterActive;
+    BOOLEAN UseTaggedStatus;
     BOOLEAN B5705Plus;
     BOOLEAN B5721Plus;
     BOOLEAN IsSerDes;
@@ -143,7 +144,6 @@ typedef struct _B57XX_ADAPTER
         BOOLEAN Shared;
         ULONG Flags;
         NDIS_MINIPORT_INTERRUPT Interrupt;
-        BOOLEAN Pending;
     } Interrupt;
 
     /* RX */
@@ -274,16 +274,6 @@ MiniportQueryInformation(
 
 VOID
 NTAPI
-MiniportDisableInterrupt(
-    _In_ NDIS_HANDLE MiniportAdapterContext);
-
-VOID
-NTAPI
-MiniportEnableInterrupt(
-    _In_ NDIS_HANDLE MiniportAdapterContext);
-
-VOID
-NTAPI
 MiniportReturnPacket(
     _In_ NDIS_HANDLE MiniportAdapterContext,
     _In_ PNDIS_PACKET Packet);
@@ -351,18 +341,6 @@ NICEnableInterrupts(
 
 VOID
 NICDisableInterrupts(
-    _In_ PB57XX_ADAPTER Adapter);
-
-VOID
-NICInterruptAcknowledge(
-    _In_ PB57XX_ADAPTER Adapter);
-
-BOOLEAN
-NICInterruptCheckAvailability(
-    _In_ PB57XX_ADAPTER Adapter);
-
-VOID
-NICInterruptSignalComplete(
     _In_ PB57XX_ADAPTER Adapter);
 
 VOID
